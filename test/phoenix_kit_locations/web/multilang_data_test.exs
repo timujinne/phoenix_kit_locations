@@ -10,6 +10,8 @@ defmodule PhoenixKitLocations.Web.MultilangDataTest do
   """
   use PhoenixKitLocations.LiveCase, async: false
 
+  import Ecto.Query
+
   alias PhoenixKit.Modules.Languages
   alias PhoenixKit.Modules.Storage
   alias PhoenixKitLocations.Locations
@@ -41,6 +43,68 @@ defmodule PhoenixKitLocations.Web.MultilangDataTest do
 
     pointers = %{"files_folder_uuid" => folder.uuid, "featured_image_uuid" => image.uuid}
     %{conn: put_test_scope(conn, fake_scope(user_uuid: user.uuid)), pointers: pointers}
+  end
+
+  test "a gallery reorder persists the new cover and its translated listing", ctx do
+    enable_french()
+    cover = ctx.pointers["featured_image_uuid"]
+    original = Storage.get_file(cover)
+
+    {:ok, second} =
+      Storage.create_file(%{
+        original_file_name: "inside.jpg",
+        file_name: "inside.jpg",
+        mime_type: "image/jpeg",
+        file_type: "image",
+        ext: "jpg",
+        file_checksum: "second-#{cover}",
+        user_file_checksum: "second-#{cover}",
+        size: 12,
+        status: "active",
+        user_uuid: original.user_uuid
+      })
+
+    location =
+      put_data(
+        fixture_location(%{name: "Main Office"}),
+        Map.merge(translated("Main Office", "Bureau"), ctx.pointers)
+      )
+
+    path = PhoenixKitLocations.Paths.location_edit(location.uuid)
+    {:ok, view, _} = live(ctx.conn, path)
+
+    Phoenix.LiveView.send_update(view.pid, PhoenixKitWeb.Components.MediaGallery,
+      id: "location-photos",
+      media_selected: [cover, second.uuid]
+    )
+
+    assert has_element?(view, "#location-photos [phx-value-uuid='#{second.uuid}']")
+
+    view
+    |> with_target("#location-photos")
+    |> render_hook("reorder_images", %{"ordered_ids" => [second.uuid, cover]})
+
+    assert {:error, {:live_redirect, _}} = view |> form("#location-form") |> render_submit()
+
+    saved = Locations.get_location(location.uuid)
+    assert saved.data["featured_image_uuid"] == second.uuid
+    assert saved.data["additional_photo_uuids"] == [cover]
+    assert get_in(saved.data, ["fr-FR", "_name"]) == "Bureau"
+    # Both positions count as references for Storage's orphan check.
+    [{_, condition} | _] = PhoenixKitLocations.file_references()
+
+    refute Repo.exists?(
+             from(f in PhoenixKit.Modules.Storage.File,
+               where: f.uuid in ^[cover, second.uuid],
+               where: ^condition
+             )
+           )
+
+    {:ok, listing, _} =
+      live(with_request_locale(ctx.conn, "fr-FR"), PhoenixKitLocations.Paths.index())
+
+    assert has_element?(listing, "#locations-list a", "Bureau")
+    assert has_element?(listing, "#locations-list img[src*='#{second.uuid}/thumbnail']")
   end
 
   defp enable_french do
@@ -77,7 +141,7 @@ defmodule PhoenixKitLocations.Web.MultilangDataTest do
   end
 
   defp refute_pointers_in_languages(data) do
-    for {lang, %{} = entry} <- data, key <- @pointer_keys do
+    for {lang, %{} = entry} <- data, key <- @pointer_keys ++ ["additional_photo_uuids"] do
       refute Map.has_key?(entry, key),
              "#{key} was copied into the #{lang} entry: #{inspect(data)}"
     end
@@ -91,7 +155,13 @@ defmodule PhoenixKitLocations.Web.MultilangDataTest do
 
     test "the first translation of a location with files keeps the pointers top-level only",
          ctx do
-      location = put_data(fixture_location(%{name: "Head Office"}), ctx.pointers)
+      gallery = [Ecto.UUID.generate()]
+
+      location =
+        put_data(
+          fixture_location(%{name: "Head Office"}),
+          Map.put(ctx.pointers, "additional_photo_uuids", gallery)
+        )
 
       {:ok, view, _html} = live(ctx.conn, "/admin/locations/#{location.uuid}/edit")
       switch_lang(view, "fr-FR")
@@ -105,6 +175,7 @@ defmodule PhoenixKitLocations.Web.MultilangDataTest do
       assert get_in(saved.data, ["fr-FR", "_name"]) == "Siège"
       assert get_in(saved.data, ["en-US", "_name"]) == "Head Office"
       assert Map.take(saved.data, @pointer_keys) == ctx.pointers
+      assert saved.data["additional_photo_uuids"] == gallery
       refute_pointers_in_languages(saved.data)
     end
 
@@ -133,10 +204,13 @@ defmodule PhoenixKitLocations.Web.MultilangDataTest do
 
   describe "multilingual content off" do
     test "a location save keeps the translations and follows the new name", ctx do
+      gallery = [Ecto.UUID.generate()]
+
       location =
         put_data(
           fixture_location(%{name: "Head Office"}),
           Map.merge(translated("Head Office", "Siège"), ctx.pointers)
+          |> Map.put("additional_photo_uuids", gallery)
         )
 
       {:ok, view, _html} = live(ctx.conn, "/admin/locations/#{location.uuid}/edit")
@@ -150,6 +224,8 @@ defmodule PhoenixKitLocations.Web.MultilangDataTest do
       assert get_in(saved.data, ["en-US", "_name"]) == "Main Office"
       assert get_in(saved.data, ["fr-FR", "_name"]) == "Siège"
       assert Map.take(saved.data, @pointer_keys) == ctx.pointers
+      assert saved.data["additional_photo_uuids"] == gallery
+      refute_pointers_in_languages(saved.data)
     end
 
     test "a space save keeps the translations and follows the new name", ctx do
@@ -158,7 +234,10 @@ defmodule PhoenixKitLocations.Web.MultilangDataTest do
       space =
         location
         |> new_space("Ground")
-        |> put_data(Map.merge(translated("Ground", "Rez-de-chaussée"), ctx.pointers))
+        |> put_data(
+          Map.merge(translated("Ground", "Rez-de-chaussée"), ctx.pointers)
+          |> Map.put("additional_photo_uuids", [Ecto.UUID.generate()])
+        )
 
       {:ok, view, _html} = live(ctx.conn, "/admin/locations/#{location.uuid}/structure")
       render_click(view, "select_space", %{"uuid" => space.uuid})
@@ -172,6 +251,7 @@ defmodule PhoenixKitLocations.Web.MultilangDataTest do
       assert get_in(saved.data, ["en-US", "_name"]) == "Ground floor"
       assert get_in(saved.data, ["fr-FR", "_name"]) == "Rez-de-chaussée"
       assert Map.take(saved.data, @pointer_keys) == ctx.pointers
+      refute Map.has_key?(saved.data, "additional_photo_uuids")
     end
 
     test "a location type save keeps the translations and follows the new name", ctx do

@@ -1,6 +1,7 @@
 defmodule PhoenixKitLocations.Web.LocationFormLiveTest do
   use PhoenixKitLocations.LiveCase
 
+  alias PhoenixKit.Modules.Storage
   alias PhoenixKitLocations.Locations
   alias PhoenixKitLocations.Paths
 
@@ -14,8 +15,16 @@ defmodule PhoenixKitLocations.Web.LocationFormLiveTest do
       assert html =~ "Address"
       assert html =~ "Contact"
       assert html =~ "Features &amp; Amenities"
-      # No persisted uuid yet, so the Details/Structure strip stays off.
-      refute has_element?(view, "[role=tablist]")
+      # No persisted uuid yet, so the strip has no Structure tab.
+      refute has_element?(view, "[role=tab]", "Structure")
+      assert has_element?(view, "#location-tabs [phx-value-tab=basics]")
+      assert has_element?(view, "[hidden] #location_email")
+      refute has_element?(view, "[hidden] #location_country")
+      view |> element("#location-tabs [phx-value-tab=details]") |> render_click()
+      refute has_element?(view, "[hidden] #location_email")
+      assert has_element?(view, "[hidden] #location_country")
+      view |> element("#location-tabs [phx-value-tab=settings]") |> render_click()
+      refute has_element?(view, "[hidden] #location_status")
     end
 
     test "submitting the form creates a location, redirects, and logs with actor_uuid",
@@ -80,18 +89,33 @@ defmodule PhoenixKitLocations.Web.LocationFormLiveTest do
       assert html =~ "value=\"Oldtown\""
     end
 
-    test "renders the Details/Structure tabs linking to the Structure page", %{conn: conn} do
+    test "renders one tab strip, with Structure linking to its page", %{conn: conn} do
       location = fixture_location(%{name: "Has Tabs"})
 
-      {:ok, view, _html} = live(conn, "/admin/locations/#{location.uuid}/edit")
+      {:ok, view, html} = live(conn, "/admin/locations/#{location.uuid}/edit")
 
-      assert has_element?(view, "a.tab-active", "Details")
+      assert length(Regex.scan(~r/role="tablist"/, html)) == 1
+      assert has_element?(view, "#location-tabs .tab-active", "Basics")
+      assert has_element?(view, "#location-tabs [phx-value-tab=details]", "Details")
+      assert has_element?(view, "#location-tabs [phx-value-tab=settings]", "Settings")
 
       assert has_element?(
                view,
-               ~s(a[href="#{Paths.location_structure(location.uuid)}"]),
+               ~s(#location-tabs a[href="#{Paths.location_structure(location.uuid)}"]),
                "Structure"
              )
+    end
+
+    test "?tab= opens the form on that panel", %{conn: conn} do
+      location = fixture_location(%{name: "Deep Link"})
+
+      {:ok, view, _html} = live(conn, "/admin/locations/#{location.uuid}/edit?tab=settings")
+
+      assert has_element?(view, "#location-tabs .tab-active", "Settings")
+      refute has_element?(view, "[hidden] #location_status")
+
+      {:ok, view, _html} = live(conn, "/admin/locations/#{location.uuid}/edit?tab=bogus")
+      assert has_element?(view, "#location-tabs .tab-active", "Basics")
     end
 
     test "updating fields persists changes, redirects, and logs with actor_uuid",
@@ -505,5 +529,111 @@ defmodule PhoenixKitLocations.Web.LocationFormLiveTest do
 
       assert is_binary(render(view))
     end
+  end
+
+  describe "photo gallery" do
+    test "a gallery photo is refused by the Files card's remove; a plain folder file is trashed",
+         %{conn: conn} do
+      user = fixture_user()
+      n = System.unique_integer([:positive])
+      {:ok, folder} = Storage.create_folder(%{name: "form-gallery-#{n}"})
+      {:ok, photo} = create_file(folder, user, "photo-#{n}.jpg")
+      {:ok, plan} = create_file(folder, user, "plan-#{n}.pdf", "application/pdf", "pdf")
+
+      location =
+        fixture_location(%{
+          name: "Gallery HQ",
+          data: %{
+            "files_folder_uuid" => folder.uuid,
+            "featured_image_uuid" => photo.uuid,
+            "additional_photo_uuids" => []
+          }
+        })
+
+      {:ok, view, _html} = live(conn, Paths.location_edit(location.uuid))
+
+      # The photo is staged in @photos, so remove_file is ignored outright:
+      # it stays attached and active (the gallery owns its removal).
+      render_click(view, "remove_file", %{"scope" => "location", "uuid" => photo.uuid})
+      assert %{status: "active", folder_uuid: folder_uuid} = Storage.get_file(photo.uuid)
+      assert folder_uuid == folder.uuid
+
+      # A non-gallery file in the same folder is removed as before.
+      render_click(view, "remove_file", %{"scope" => "location", "uuid" => plan.uuid})
+      assert %{status: "trashed"} = Storage.get_file(plan.uuid)
+    end
+
+    test "removing a photo from the gallery does not let the files card trash it", %{conn: conn} do
+      user = fixture_user()
+      n = System.unique_integer([:positive])
+      {:ok, folder} = Storage.create_folder(%{name: "form-gallery-keep-#{n}"})
+      {:ok, photo} = create_file(folder, user, "keep-#{n}.jpg")
+
+      location =
+        fixture_location(%{
+          name: "Keep Cover",
+          data: %{
+            "files_folder_uuid" => folder.uuid,
+            "featured_image_uuid" => photo.uuid,
+            "additional_photo_uuids" => []
+          }
+        })
+
+      {:ok, view, _html} = live(conn, Paths.location_edit(location.uuid))
+
+      send(
+        view.pid,
+        {PhoenixKitWeb.Components.MediaGallery, "location-photos", {:changed, []}}
+      )
+
+      render(view)
+      render_click(view, "remove_file", %{"scope" => "location", "uuid" => photo.uuid})
+
+      assert %{status: "active", folder_uuid: folder_uuid} = Storage.get_file(photo.uuid)
+      assert folder_uuid == folder.uuid
+    end
+
+    test "a gallery change keeps only real file uuids", %{conn: conn} do
+      user = fixture_user()
+      n = System.unique_integer([:positive])
+      {:ok, folder} = Storage.create_folder(%{name: "form-gallery-uuid-#{n}"})
+      {:ok, photo} = create_file(folder, user, "real-#{n}.jpg")
+
+      location =
+        fixture_location(%{
+          name: "Uuid Gallery",
+          data: %{"files_folder_uuid" => folder.uuid}
+        })
+
+      {:ok, view, _html} = live(conn, Paths.location_edit(location.uuid))
+
+      send(view.pid, {
+        PhoenixKitWeb.Components.MediaGallery,
+        "location-photos",
+        {:changed, ["not-a-uuid", photo.uuid, photo.uuid]}
+      })
+
+      assert {:error, {:live_redirect, _}} = view |> form("#location-form") |> render_submit()
+
+      saved = Locations.get_location(location.uuid)
+      assert saved.data["featured_image_uuid"] == photo.uuid
+      refute Map.has_key?(saved.data, "additional_photo_uuids")
+    end
+  end
+
+  defp create_file(folder, user, name, mime \\ "image/jpeg", ext \\ "jpg") do
+    Storage.create_file(%{
+      original_file_name: name,
+      file_name: name,
+      mime_type: mime,
+      file_type: if(ext == "jpg", do: "image", else: "document"),
+      ext: ext,
+      file_checksum: "c-#{name}",
+      user_file_checksum: "u-#{name}",
+      size: 10,
+      status: "active",
+      user_uuid: user.uuid,
+      folder_uuid: folder.uuid
+    })
   end
 end
